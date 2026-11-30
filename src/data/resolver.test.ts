@@ -290,6 +290,200 @@ describe('resolver', () => {
     });
   });
 
+  describe('FHIR pagination', () => {
+    it('combines entries from multiple FHIR Bundle pages', async () => {
+      mockedAxios.get
+        .mockResolvedValueOnce({
+          status: 200,
+          data: {
+            resourceType: 'Bundle',
+            total: 3,
+            entry: [{ resource: { id: 'one' } }],
+            link: [
+              { relation: 'self', url: `${BASE}/page1` },
+              { relation: 'next', url: `${BASE}/page2` },
+            ],
+          },
+        })
+        .mockResolvedValueOnce({
+          status: 200,
+          data: {
+            resourceType: 'Bundle',
+            entry: [{ resource: { id: 'two' } }, { resource: { id: 'three' } }],
+            link: [{ relation: 'self', url: `${BASE}/page2` }],
+          },
+        });
+
+      const result = await resolve(
+        {
+          sources: {
+            reports: { api: 'fhir', resource: 'DiagnosticReport' },
+          },
+        },
+        {},
+        {},
+      );
+
+      expect((result.reports as any).entry).toHaveLength(3);
+      expect(
+        (result.reports as any).entry.map((item: any) => item.resource.id),
+      ).toEqual(['one', 'two', 'three']);
+      expect((result.reports as any).total).toBe(3);
+      expect(mockedAxios.get).toHaveBeenCalledTimes(2);
+    });
+
+    it('resolves relative next links and forwards authentication', async () => {
+      mockedAxios.get
+        .mockResolvedValueOnce({
+          status: 200,
+          data: {
+            resourceType: 'Bundle',
+            entry: [{ resource: { id: 'one' } }],
+            link: [{ relation: 'next', url: '?page=2' }],
+          },
+        })
+        .mockResolvedValueOnce({
+          status: 200,
+          data: {
+            resourceType: 'Bundle',
+            entry: [{ resource: { id: 'two' } }],
+          },
+        });
+
+      await resolve(
+        {
+          sources: {
+            reports: { api: 'fhir', resource: 'DiagnosticReport' },
+          },
+        },
+        {},
+        { sessionId: 'session-123' },
+      );
+
+      expect(mockedAxios.get).toHaveBeenNthCalledWith(
+        2,
+        `${BASE}/openmrs/ws/fhir2/R4/DiagnosticReport?page=2`,
+        expect.objectContaining({
+          headers: expect.objectContaining({
+            Cookie: 'JSESSIONID=session-123',
+          }),
+        }),
+      );
+    });
+
+    it('fails instead of silently returning incomplete results when a later page returns 400', async () => {
+      mockedAxios.get
+        .mockResolvedValueOnce({
+          status: 200,
+          data: {
+            resourceType: 'Bundle',
+            entry: [{ resource: { id: 'one' } }],
+            link: [{ relation: 'next', url: `${BASE}/page2` }],
+          },
+        })
+        .mockRejectedValueOnce({
+          isAxiosError: true,
+          response: { status: 400 },
+        });
+
+      await expect(
+        resolve(
+          {
+            sources: {
+              reports: { api: 'fhir', resource: 'DiagnosticReport' },
+            },
+          },
+          {},
+          {},
+        ),
+      ).rejects.toBeInstanceOf(BadGatewayError);
+
+      expect(mockedAxios.get).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not paginate REST Bundle responses', async () => {
+      mockedAxios.get.mockResolvedValue({
+        status: 200,
+        data: {
+          resourceType: 'Bundle',
+          entry: [{ resource: { id: 'one' } }],
+          link: [{ relation: 'next', url: `${BASE}/page2` }],
+        },
+      });
+
+      await resolve(
+        {
+          sources: {
+            reports: { api: 'rest', resource: '/openmrs/ws/rest/v1/reports' },
+          },
+        },
+        {},
+        {},
+      );
+
+      expect(mockedAxios.get).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects pagination links to another origin', async () => {
+      mockedAxios.get.mockResolvedValueOnce({
+        status: 200,
+        data: {
+          resourceType: 'Bundle',
+          entry: [],
+          link: [{ relation: 'next', url: 'https://example.com/page2' }],
+        },
+      });
+
+      await expect(
+        resolve(
+          {
+            sources: {
+              reports: { api: 'fhir', resource: 'DiagnosticReport' },
+            },
+          },
+          {},
+          {},
+        ),
+      ).rejects.toBeInstanceOf(BadGatewayError);
+
+      expect(mockedAxios.get).toHaveBeenCalledTimes(1);
+    });
+
+    it('detects repeated pagination links', async () => {
+      mockedAxios.get
+        .mockResolvedValueOnce({
+          status: 200,
+          data: {
+            resourceType: 'Bundle',
+            entry: [],
+            link: [{ relation: 'next', url: `${BASE}/page2` }],
+          },
+        })
+        .mockResolvedValueOnce({
+          status: 200,
+          data: {
+            resourceType: 'Bundle',
+            entry: [],
+            link: [{ relation: 'next', url: `${BASE}/page2` }],
+          },
+        });
+
+      await expect(
+        resolve(
+          {
+            sources: {
+              reports: { api: 'fhir', resource: 'DiagnosticReport' },
+            },
+          },
+          {},
+          {},
+        ),
+      ).rejects.toThrow(/pagination loop detected/i);
+
+      expect(mockedAxios.get).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe('parallel fetch', () => {
     it('fetches multiple sources in parallel and returns all results', async () => {
       mockedAxios.get
