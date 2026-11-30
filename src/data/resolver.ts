@@ -40,7 +40,12 @@ async function fetchSources(
       const value =
         source.api === 'image'
           ? await fetchImageSource(sourceName, url, authHeaders)
-          : await fetchJsonSource(sourceName, url, authHeaders);
+          : await fetchJsonSource(
+              sourceName,
+              url,
+              authHeaders,
+              source.api === 'fhir',
+            );
       return [sourceName, value] as [string, unknown];
     }),
   );
